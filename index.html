@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CFG Syntax Analyser</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600;700&family=JetBrains+Mono&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><h1>Syntax analyser</h1>
+<p>Check a small C-like program against a context-free grammar. Press Ctrl+Enter to analyse.</p></header>
+<div class="pipe"><div id="s1">Grammar<small>FIRST, FOLLOW, LL(1) table</small></div><div id="s2">Lexer<small>DFA makes tokens</small></div><div id="s3">Parser<small>PDA checks syntax</small></div></div>
+<div class="in">
+<div class="pane"><label for="g">Context-free grammar (first rule is the start symbol)</label><textarea id="g" spellcheck="false" style="height:280px;display:block"></textarea></div>
+<div class="pane"><label for="src">Source code</label><div class="ed"><pre id="nums"></pre><textarea id="src" spellcheck="false" wrap="off">int a = 5;
+int b;
+b = a * (a + 2);
+if (b >= 10) {
+  b = b - 1;
+} else {
+  b = 0;
+}
+while (a > 0) { a = a - 1; }</textarea></div></div>
+</div>
+<button id="run">Analyse code</button><button id="tests">Run test cases</button>
+<div id="verdict" role="status"></div>
+<div id="tabs"></div>
+<div id="out"></div>
+<script>
+const DEFAULT = `Program -> StmtList
+StmtList -> Stmt StmtList | ε
+Stmt -> type id Init ; | id = E ; | if ( Cond ) Block Else | while ( Cond ) Block | Block
+Init -> = E | ε
+Else -> else Block | ε
+Block -> { StmtList }
+Cond -> E relop E
+E -> T E'
+E' -> + T E' | - T E' | ε
+T -> F T'
+T' -> * F T' | / F T' | ε
+F -> ( E ) | id | num`;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const table = rows => '<table>' + rows.map((r,i) => `<tr class="${/^(Pass|Accept)$/.test(r[r.length-1]) ? 'ok' : /^(Fail|Error)$/.test(r[r.length-1]) ? 'bad' : ''}">` + r.map(c => i ? `<td>${esc(c)}</td>` : `<th>${esc(c)}</th>`).join('') + '</tr>').join('') + '</table>';
+
+// ---------- Lexical analysis (hand-built DFA) ----------
+// Each edge: [from, label, character test, to]. The lexer and the diagram both use this list.
+const is = set => c => set.includes(c);
+const letter = c => /[A-Za-z_]/.test(c), digit = c => c >= '0' && c <= '9', space = is(' \t\r\n');
+const EDGES = [
+  ['S','letter',letter,'ID'], ['ID','letter, digit',c => letter(c) || digit(c),'ID'],
+  ['S','digit',digit,'NUM'], ['NUM','digit',digit,'NUM'], ['NUM','.',is('.'),'DOT'],
+  ['DOT','digit',digit,'FRAC'], ['FRAC','digit',digit,'FRAC'],
+  ['S','< >',is('<>'),'REL'], ['REL','=',is('='),'REL2'],
+  ['S','=',is('='),'ASG'], ['ASG','=',is('='),'REL2'],
+  ['S','!',is('!'),'BANG'], ['BANG','=',is('='),'REL2'],
+  ['S','/',is('/'),'SLASH'], ['SLASH','/',is('/'),'COM'], ['COM','not newline',c => c !== '\n','COM'],
+  ['S','+ - * ( ) { } ; ,',is('+-*(){};,'),'SYM'],
+  ['S','space',space,'WS'], ['WS','space',space,'WS']
+];
+const FINAL = ['ID','NUM','FRAC','REL','REL2','ASG','SLASH','SYM','WS','COM'];
+
+function lex(src){
+  const tokens = []; let pos = 0, line = 1, col = 1;
+  while (pos < src.length){
+    let state = 'S', end = pos, last = null;
+    for (let i = pos; i < src.length; i++){
+      const edge = EDGES.find(e => e[0] === state && e[2](src[i]));
+      if (!edge) break;
+      state = edge[3];
+      if (FINAL.includes(state)){ last = state; end = i + 1; }   // longest match
+    }
+    if (!last) throw Error(`Lexical error at line ${line}, column ${col}: unknown character "${src[pos]}"`);
+    const text = src.slice(pos, end);
+    if (last !== 'WS' && last !== 'COM'){
+      let type = text;
+      if (last === 'ID') type = /^(if|else|while)$/.test(text) ? text : /^(int|float)$/.test(text) ? 'type' : 'id';
+      if (last === 'NUM' || last === 'FRAC') type = 'num';
+      if (last === 'REL' || last === 'REL2') type = 'relop';
+      tokens.push({type, text, line, col});
+    }
+    for (const c of text){ if (c === '\n'){ line++; col = 1; } else col++; }
+    pos = end;
+  }
+  tokens.push({type:'$', text:'$', line, col});
+  return tokens;
+}
+
+// ---------- Transition diagrams (SVG) ----------
+const svg = (w, ht, body) => `<svg viewBox="0 0 ${w} ${ht}" width="${w}" style="max-width:none;font:13px Consolas,monospace" fill="currentColor"><defs><marker id="ah" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>${body}</svg>`;
+const arrow = d => `<path d="${d}" fill="none" stroke="currentColor" marker-end="url(#ah)"/>`;
+const text = (x, y, s) => `<text x="${x}" y="${y}" text-anchor="middle">${esc(s)}</text>`;
+const node = (name, x, y, final) => `<circle cx="${x}" cy="${y}" r="22" fill="none" stroke="currentColor"/>` + (final ? `<circle cx="${x}" cy="${y}" r="18" fill="none" stroke="currentColor"/>` : '') + text(x, y + 4, name);
+const loop = (x, y) => arrow(`M${x-10} ${y-20}C${x-28} ${y-55} ${x+28} ${y-55} ${x+10} ${y-20}`);
+const line2 = (x1, y1, x2, y2) => {
+  const d = Math.hypot(x2 - x1, y2 - y1), dx = (x2 - x1) / d * 22, dy = (y2 - y1) / d * 22;
+  return arrow(`M${x1+dx} ${y1+dy}L${x2-dx} ${y2-dy}`);
+};
+
+function dfaDiagram(){
+  const P = {S:[60,300], ID:[260,50], NUM:[260,125], DOT:[440,125], FRAC:[620,125], REL:[260,200], REL2:[620,265],
+    ASG:[260,265], BANG:[260,335], SLASH:[260,410], COM:[440,410], SYM:[260,480], WS:[260,555]};
+  let s = arrow('M5 300L38 300');
+  for (const [from, label, , to] of EDGES){
+    const [x1, y1] = P[from], [x2, y2] = P[to];
+    if (from === to) s += loop(x1, y1) + text(x1 + 55, y1 - 30, label);
+    else {
+      const f = from === 'S' ? .7 : .4;
+      s += line2(x1, y1, x2, y2) + text(x1 + (x2 - x1) * f, y1 + (y2 - y1) * f - 5, label);
+    }
+  }
+  for (const [name, [x, y]] of Object.entries(P)) s += node(name, x, y, FINAL.includes(name));
+  return '<p>Lexer DFA. Double circles are accepting states. A missing edge ends the current token.</p>' + svg(720, 590, s);
+}
+
+function pdaDiagram(start){
+  const s = arrow('M10 130L58 130') + node('q0', 80, 130) + node('q1', 340, 130) + node('qf', 600, 130, true) +
+    line2(80, 130, 340, 130) + text(210, 120, `ε, $ / ${start} $`) +
+    line2(340, 130, 600, 130) + text(470, 120, '$, $ / $') +
+    loop(340, 130) + text(340, 45, 'expand: ε, A / α   if M[A, a] = A → α') + text(340, 65, 'match: a, a / ε') +
+    text(340, 190, 'Label: input read, stack top / stack replacement (top on the left)');
+  return '<p>Parser PDA. In an expand move, a is the next token: it is looked at but not consumed.</p>' + svg(680, 205, s);
+}
+
+// ---------- Grammar, FIRST, FOLLOW, LL(1) table ----------
+function build(text){
+  const G = new Map();
+  for (const raw of text.split('\n')){
+    if (!raw.trim()) continue;
+    const p = raw.split('->');
+    if (p.length !== 2 || !p[0].trim()) throw Error('Grammar error: write each rule as A -> x y | z. Check: ' + raw);
+    const A = p[0].trim();
+    if (!G.has(A)) G.set(A, []);
+    for (const alt of p[1].split('|'))
+      G.get(A).push(alt.trim().split(/\s+/).filter(s => s && s !== 'ε' && s !== 'eps'));
+  }
+  if (!G.size) throw Error('Grammar error: the grammar is empty.');
+  const start = G.keys().next().value, FIRST = {}, FOLLOW = {};
+  for (const A of G.keys()){ FIRST[A] = new Set(); FOLLOW[A] = new Set(); }
+  const firstOf = seq => {
+    const out = new Set();
+    for (const s of seq){
+      if (!G.has(s)){ out.add(s); return out; }
+      for (const t of FIRST[s]) if (t !== 'ε') out.add(t);
+      if (!FIRST[s].has('ε')) return out;
+    }
+    return out.add('ε');
+  };
+  FOLLOW[start].add('$');
+  let changed = true;
+  const add = (set, t) => { if (!set.has(t)){ set.add(t); changed = true; } };
+  while (changed){
+    changed = false;
+    for (const [A, alts] of G) for (const rhs of alts){
+      firstOf(rhs).forEach(t => add(FIRST[A], t));
+      rhs.forEach((B, i) => {
+        if (!G.has(B)) return;
+        const rest = firstOf(rhs.slice(i + 1));
+        rest.forEach(t => { if (t !== 'ε') add(FOLLOW[B], t); });
+        if (rest.has('ε')) FOLLOW[A].forEach(t => add(FOLLOW[B], t));
+      });
+    }
+  }
+  const M = {}, conflicts = [];
+  for (const [A, alts] of G){
+    M[A] = new Map();
+    for (const rhs of alts){
+      const f = firstOf(rhs);
+      const look = new Set([...f].filter(t => t !== 'ε'));
+      if (f.has('ε')) FOLLOW[A].forEach(t => look.add(t));
+      for (const t of look){
+        if (M[A].has(t)) conflicts.push(`${A} on "${t}"`);
+        M[A].set(t, rhs);
+      }
+    }
+  }
+  return {G, start, FIRST, FOLLOW, M, conflicts};
+}
+
+// ---------- Syntax analysis (table-driven pushdown automaton) ----------
+function parse(g, tokens){
+  const root = {sym: g.start, kids: []};
+  const stack = [{sym:'$'}, root], trace = [];
+  let i = 0;
+  for (let step = 0; step < 5000; step++){
+    const top = stack[stack.length - 1], t = tokens[i];
+    const row = [stack.map(n => n.sym).join(' '), tokens.slice(i).map(x => x.text).join(' ')];
+    const fail = expected => {
+      trace.push([...row, 'Error']);
+      return {ok:false, trace, root, msg:`Syntax error at line ${t.line}, column ${t.col}: found "${t.type === '$' ? 'end of input' : t.text}", expected ${expected}`};
+    };
+    if (top.sym === '$' && t.type === '$'){
+      trace.push([...row, 'Accept']);
+      return {ok:true, trace, root, msg:'Accepted: the code belongs to the language of this grammar.'};
+    }
+    if (g.G.has(top.sym)){
+      const rhs = g.M[top.sym].get(t.type);
+      if (!rhs) return fail([...g.M[top.sym].keys()].join('  or  ') || 'nothing (rule never terminates)');
+      stack.pop();
+      top.kids = (rhs.length ? rhs : ['ε']).map(sym => ({sym, kids: []}));
+      if (rhs.length) stack.push(...[...top.kids].reverse());
+      trace.push([...row, `Expand ${top.sym} → ${rhs.join(' ') || 'ε'}`]);
+    } else if (top.sym === t.type){
+      stack.pop(); top.text = t.text; i++;
+      trace.push([...row, `Match ${t.text}`]);
+    } else return fail(top.sym === '$' ? 'end of input' : top.sym);
+  }
+  return {ok:false, trace, root, msg:'Stopped after 5000 steps: the input is too long for this demo.'};
+}
+
+function tree(n, pre = '', last = true, isRoot = true){
+  const label = n.text && n.text !== n.sym ? `${n.sym}: ${n.text}` : n.sym;
+  let s = (isRoot ? '' : pre + (last ? '└─ ' : '├─ ')) + label + '\n';
+  const next = isRoot ? '' : pre + (last ? '   ' : '│  ');
+  n.kids.forEach((k, i) => s += tree(k, next, i === n.kids.length - 1, false));
+  return s;
+}
+
+function show(views){
+  $('tabs').innerHTML = ''; $('out').innerHTML = '';
+  Object.entries(views).forEach(([name, html], i) => {
+    const b = document.createElement('button');
+    b.textContent = name;
+    b.onclick = () => {
+      [...$('tabs').children].forEach(c => c.classList.toggle('on', c === b));
+      $('out').innerHTML = html;
+    };
+    $('tabs').append(b);
+    if (!i) b.onclick();
+  });
+}
+const verdict = (ok, msg) => { $('verdict').className = ok ? 'ok' : 'bad'; $('verdict').textContent = msg; };
+
+function gutter(bad){
+  $('nums').innerHTML = $('src').value.split('\n').map((_, i) => i + 1 === bad ? `<b>${i + 1}</b>` : i + 1).join('\n');
+  $('nums').scrollTop = $('src').scrollTop;
+}
+const stages = (...s) => s.forEach((c, i) => $('s' + (i + 1)).className = c);
+function analyse(){
+  stages('', '', ''); gutter();
+  try {
+    const g = build($('g').value), views = {};
+    const sets = table([['Non-terminal','FIRST','FOLLOW'], ...[...g.G.keys()].map(A => [A, [...g.FIRST[A]].join('  '), [...g.FOLLOW[A]].join('  ')])]);
+    const ll = table([['Non-terminal','Lookahead','Production'], ...Object.entries(g.M).flatMap(([A, m]) => [...m].map(([t, r]) => [A, t, `${A} → ${r.join(' ') || 'ε'}`]))]);
+    if (g.conflicts.length){
+      show({'FIRST and FOLLOW': sets});
+      stages('bad', '', '');
+      return verdict(false, 'This grammar is not LL(1). Remove left recursion or common prefixes. Conflicts: ' + g.conflicts.join(', '));
+    }
+    const tokens = lex($('src').value), r = parse(g, tokens);
+    views['Parse trace'] = table([['Stack (top at right)','Remaining input','Action'], ...r.trace]);
+    views['Parse tree'] = `<pre>${esc(tree(r.root))}</pre>`;
+    views['Tokens'] = table([['Lexeme','Token','Line','Column'], ...tokens.slice(0, -1).map(t => [t.text, t.type, t.line, t.col])]);
+    views['FIRST and FOLLOW'] = sets;
+    views['LL(1) table'] = ll;
+    views['DFA diagram'] = dfaDiagram();
+    views['PDA diagram'] = pdaDiagram(g.start);
+    show(views);
+    verdict(r.ok, r.msg);
+    stages('ok', 'ok', r.ok ? 'ok' : 'bad');
+    gutter(r.ok ? 0 : tokens.length && +(r.msg.match(/line (\d+)/) || [])[1]);
+  } catch (e){ show({}); verdict(false, e.message);
+    const lexical = e.message.startsWith('Lexical');
+    stages(lexical ? 'ok' : 'bad', lexical ? 'bad' : '', '');
+    gutter(+(e.message.match(/line (\d+)/) || [])[1]);
+  }
+}
+
+const CASES = [
+  ['Declaration', 'int x = 10;', true],
+  ['Nested expression', 'x = (a + b) * c / 2;', true],
+  ['if-else', 'if (a > b) { a = b; } else { b = a; }', true],
+  ['Nested while', 'while (i < 5) { while (j != 0) { j = j - 1; } }', true],
+  ['Empty program', '', true],
+  ['Missing semicolon', 'int x = 10', false],
+  ['Unbalanced bracket', 'x = (a + b;', false],
+  ['Missing operand', 'x = a + ;', false],
+  ['else without if', 'else { x = 1; }', false],
+  ['Decimal and comment', 'x = 2.5; // note', true],
+  ['Lone ! operator', 'if (a ! b) { }', false],
+  ['Illegal character', 'x = a @ b;', false]
+];
+function runTests(){
+  stages('', '', ''); gutter();
+  const g = build(DEFAULT);
+  let passed = 0;
+  const rows = CASES.map(([name, code, expected]) => {
+    let r;
+    try { r = parse(g, lex(code)); } catch (e){ r = {ok:false, msg:e.message}; }
+    const pass = r.ok === expected;
+    if (pass) passed++;
+    return [name, code, expected ? 'Accept' : 'Reject', r.msg, pass ? 'Pass' : 'Fail'];
+  });
+  show({'Test results': table([['Test case','Input','Expected','Output','Result'], ...rows])});
+  verdict(passed === CASES.length, `${passed} of ${CASES.length} test cases passed (default grammar).`);
+}
+$('g').value = DEFAULT;
+$('run').onclick = analyse;
+$('tests').onclick = runTests;
+$('src').oninput = () => gutter();
+$('src').onscroll = () => $('nums').scrollTop = $('src').scrollTop;
+$('src').onkeydown = $('g').onkeydown = e => { if (e.ctrlKey && e.key === 'Enter') analyse(); };
+analyse();
+</script>
+</body>
+</html>
